@@ -346,7 +346,13 @@ class SMWDetector:
 
         # ── Phase 3: walk back through gameplay to find level-start boundary ─
         # Detects BOTH black frames (normal levels) and dim transitions
-        # (Level 2 one-screen sections where rooms fade to ~57% brightness)
+        # (Level 2 one-screen sections where rooms fade to ~57% brightness).
+        #
+        # PIPE/DOOR FILTER: Mid-level pipe and door transitions also create
+        # brief black frames (~0.2-0.5s). We only want the level-START black
+        # which persists for 0.5s+. So when we find a boundary, we probe
+        # 0.5s EARLIER — if that frame is ALSO a boundary, the darkness has
+        # lasted long enough to be a real level transition, not a pipe flash.
         found_ts = None
         while t > scan_start:
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * src_fps))
@@ -354,11 +360,21 @@ class SMWDetector:
             if not ret:
                 break
             if self._is_level_boundary(frame):
+                # Check duration: probe 0.5s earlier
+                t_probe = t - 0.5
+                if t_probe > scan_start:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(t_probe * src_fps))
+                    ret2, frame2 = cap.read()
+                    if ret2 and not self._is_level_boundary(frame2):
+                        # Darkness lasted < 0.5s — this is a pipe/door flash, skip it
+                        self.log(f"  Skipping short transition @ {self._fmt(t)} (pipe/door)")
+                        t -= step_sec
+                        continue
                 found_ts = t
-                h = frame.shape[0]
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                game = gray[int(h*self.CC_GAME_ZONE_TOP):int(h*self.CC_GAME_ZONE_BOT),:]
-                btype = "black" if game.mean() < self.BLACK_THRESH else "dim transition"
+                h2 = frame.shape[0]
+                gray2 = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                game2 = gray2[int(h2*self.CC_GAME_ZONE_TOP):int(h2*self.CC_GAME_ZONE_BOT),:]
+                btype = "black" if game2.mean() < self.BLACK_THRESH else "dim transition"
                 self.log(f"  Level-start boundary ({btype}) @ {self._fmt(t)}")
                 break
             t -= step_sec
@@ -930,6 +946,7 @@ class KaizoClipperApp(tk.Tk):
         self._prefix      = tk.StringVar(value="level")
         self._scan_start  = tk.StringVar(value="")
         self._scan_end    = tk.StringVar(value="")
+        self._manual_ts_var = tk.StringVar(value="")
 
         self._events: list[DetectionEvent] = []
         self._cancel_flag = [False]
@@ -1077,7 +1094,7 @@ class KaizoClipperApp(tk.Tk):
         # Bind single click → load preview
         self._tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
-        # Select-all / clear buttons
+        # Select-all / clear / manual clip buttons
         sel_row = tk.Frame(mid, bg=DARK_BG)
         sel_row.pack(fill="x", pady=(4, 0))
         tk.Button(sel_row, text="Select All", command=self._select_all,
@@ -1089,6 +1106,24 @@ class KaizoClipperApp(tk.Tk):
         tk.Button(sel_row, text="Clear Events", command=self._clear_events,
                   bg=PANEL_BG, fg=SUBTEXT, relief="flat", font=FONT_SMALL,
                   cursor="hand2", activebackground=BORDER).pack(side="right")
+
+        # Manual clip row — for keyholes, switch palaces, anything CC doesn't catch
+        manual_row = tk.Frame(mid, bg=DARK_BG)
+        manual_row.pack(fill="x", pady=(6, 0))
+        tk.Label(manual_row, text="✚ Manual clip at",
+                 bg=DARK_BG, fg=ACCENT2, font=FONT_SMALL).pack(side="left")
+        self._manual_ts_var = tk.StringVar(value="")
+        tk.Entry(manual_row, textvariable=self._manual_ts_var, width=9,
+                 bg=PANEL_BG, fg=TEXT, insertbackground=TEXT,
+                 relief="flat", highlightthickness=1,
+                 highlightbackground=BORDER, font=FONT_SMALL,
+                 justify="center").pack(side="left", padx=4)
+        tk.Label(manual_row, text="HH:MM:SS",
+                 bg=DARK_BG, fg=SUBTEXT, font=FONT_SMALL).pack(side="left")
+        tk.Button(manual_row, text="Add", command=self._add_manual_clip,
+                  bg=PANEL_BG, fg=TEXT, relief="flat", font=FONT_SMALL,
+                  cursor="hand2", padx=6,
+                  activebackground=ACCENT2).pack(side="left", padx=(6, 0))
 
         # ── RIGHT: Preview ──────────────────────
         self._section(right, "CLIP PREVIEW")
@@ -1381,6 +1416,71 @@ class KaizoClipperApp(tk.Tk):
 
     def _deselect_all(self):
         self._tree.selection_remove(*self._tree.get_children())
+
+    def _add_manual_clip(self):
+        """
+        Add a manual clip event at a user-specified timestamp.
+        Used for endings that don't produce a COURSE CLEAR screen:
+          - Keyhole exits
+          - Switch Palace completions
+          - Any other custom clip point
+        The user types the goal timestamp (HH:MM:SS) and the tool
+        finds the level start by scanning backwards just like auto-detected events.
+        """
+        raw = self._manual_ts_var.get().strip()
+        if not raw:
+            messagebox.showwarning("No timestamp",
+                "Enter a timestamp in the format HH:MM:SS or MM:SS.")
+            return
+
+        ts = self._parse_time(raw)
+        if ts is None or ts <= 0:
+            messagebox.showerror("Invalid timestamp",
+                f"Could not parse '{raw}'.\nUse HH:MM:SS, MM:SS, or plain seconds.")
+            return
+
+        src = self._video_path.get()
+        if not src or not os.path.isfile(src):
+            messagebox.showwarning("No video",
+                "Load a VOD file first so the level start can be found.")
+            return
+
+        # Create a synthetic DetectionEvent at this timestamp
+        evt = DetectionEvent(
+            timestamp    = ts,
+            event_type   = "manual",
+            confidence   = 1.0,
+            frame_number = 0,
+        )
+
+        idx = len(self._events)
+        self._events.append(evt)
+
+        self._log(f"Manual clip added @ {self._fmt(ts)} — finding level start…", "info")
+        self._btn_clip.config(state="disabled")
+        self._btn_merge.config(state="disabled")
+
+        def _worker():
+            try:
+                detector = SMWDetector(log_fn=self._log)
+                start_ts = detector.find_level_start(
+                    src, ts, max_lookback=self._max_lookback.get())
+                # For manual clips, end = goal_ts + tail padding (no CC tally scan)
+                end_ts = ts + self._pad_end.get()
+                evt._clip_start = start_ts
+                evt._clip_end   = end_ts
+                self._log(
+                    f"  Manual clip: {self._fmt(start_ts)} → {self._fmt(end_ts)}", "dim")
+                self._add_tree_row(idx, evt, start_ts)
+                self.after(0, lambda: self._btn_clip.config(state="normal"))
+                self.after(0, lambda: self._btn_merge.config(state="normal"))
+                self._manual_ts_var.set("")   # clear the entry
+            except Exception as e:
+                self._log(f"  Error finding level start: {e}", "err")
+                self.after(0, lambda: self._btn_clip.config(state="normal"))
+                self.after(0, lambda: self._btn_merge.config(state="normal"))
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     # ── Widget helpers ────────────────────────
 
